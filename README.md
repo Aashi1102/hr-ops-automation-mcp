@@ -187,14 +187,29 @@ HR_Assist_Project/
 │   ├── meeting_manager.py    # Schedule / list / cancel with conflict checks
 │   ├── ticket_manager.py     # Equipment & software request tickets
 │   └── schemas.py            # Pydantic request/response models
-├── test/
-│   ├── test_employee.py      # Fuzzy search & seeding sanity check
-│   └── smtp_check.py         # Gmail SMTP connectivity check
+├── evaluation/               # LLM tool-calling evaluation harness
+│   ├── cases.json            # 47 test cases with expected tool calls and outcomes
+│   ├── harness.py            # runs agents against the real MCP tools and scores them
+│   ├── llm_clients.py        # Azure OpenAI / Groq / OpenAI clients + a no-LLM oracle
+│   ├── run_eval.py           # CLI
+│   └── results/              # saved reports and full traces
+├── tests/                    # pytest suite (108 tests)
+│   ├── test_employee.py      # Name search, ambiguity handling, hierarchy
+│   ├── test_leave.py         # Balance, validation, duplicates, past dates
+│   ├── test_meetings.py      # Scheduling, conflicts, cancel, sorting
+│   ├── test_tickets.py       # Ticket lifecycle and filters
+│   ├── test_email.py         # Dry-run, message building, credentials
+│   ├── test_seed.py          # Reproducible demo data
+│   ├── test_eval_harness.py  # Checks the evaluation scorer itself
+│   └── test_server_tools.py  # The real MCP tools, incl. calls via the MCP layer
+├── scripts/smtp_check.py     # Gmail SMTP connectivity check
+├── .github/workflows/tests.yml  # CI: runs pytest on every push
 ├── src/hr_assist_project/    # Package scaffold (uv)
 ├── pyproject.toml            # Project metadata & dependencies
 ├── uv.lock                   # Locked dependency versions
 ├── .python-version           # Python 3.11
-└── .env                      # Local secrets (never commit!)
+├── .env.example              # Template for local secrets
+└── .env                      # Your local secrets (git-ignored, never commit!)
 ```
 
 ---
@@ -272,14 +287,19 @@ Create a `.env` file in the project root:
 ```env
 Email=your_hr_email@gmail.com
 Password=your_16_character_google_app_password
+EMAIL_DRY_RUN=true
 ```
 
-> ⚠️ **Never commit `.env`.** Make sure it is listed in `.gitignore`, and use a Google *App Password* — not your real account password.
+(or `cp .env.example .env` and edit it.)
+
+> ⚠️ **Never commit `.env`.** It is listed in `.gitignore`. Use a Google *App Password* — not your real account password.
+
+`EMAIL_DRY_RUN=true` makes `send_email` log the message instead of sending it, which is safe for demos. Set it to `false` to send real emails.
 
 ### 4. Verify SMTP (optional)
 
 ```bash
-uv run python test/smtp_check.py
+uv run python scripts/smtp_check.py
 ```
 
 ### 5. Run the server
@@ -338,14 +358,67 @@ Restart Claude Desktop — the HR tools and the `onboard_new_employee` prompt wi
 ## 🧪 Testing
 
 ```bash
-# Seeding + fuzzy search sanity check
-uv run python test/test_employee.py
-
-# Gmail SMTP authentication check
-uv run python test/smtp_check.py
+uv run pytest -v
 ```
 
+The suite (108 tests, run in CI on every push) covers the business logic of all four managers, the email sender in dry-run mode, and the real MCP tool functions, including calls made through the MCP layer with JSON arguments. Seed data accepts a `seed` so tests are reproducible.
+
+```bash
+# Gmail SMTP authentication check (needs real credentials in .env)
+uv run python scripts/smtp_check.py
+```
+
+### Issues found and fixed through testing
+
+- Name search only matched near-full names (`"Tony"` and `"Sarah"` found nobody). It is now case-insensitive, supports first/last names, and raises a clear error when a name is ambiguous instead of silently picking one person.
+- Seeded and tool-created meetings used different formats, so conflicts with seeded meetings were never detected. They now share one schema.
+- Leave requests accepted duplicate dates, past dates and empty lists. All are now rejected.
+- Employees added through `add_employee` had no leave record. They now get a default balance.
+- `list_tickets` required a `status` argument its docs called optional, and seeded tickets used a different id format. Both fixed.
+- **Employees without a manager could not be looked up.** `get_employee_details` was declared to return `Dict[str, str]`, but top-level employees have `manager_id = None`, so MCP rejected the result and hid the reason (found by manual testing in Claude Desktop; now covered by tests that look up every seeded employee through the MCP layer).
+- **Tool errors were invisible to the AI.** MCP hides the message of unexpected exceptions, so a client only saw "Error executing tool X" and could never explain *why* (unknown employee, meeting conflict, ambiguous name). Business-rule errors are now re-raised as `ToolError` so the real reason reaches the model.
+- The onboarding prompt asked the model to email login credentials. Removed, and it now verifies the manager first.
+
 ---
+
+## 📊 Evaluating tool-calling accuracy
+
+Unit tests prove the *code* is right. The evaluation measures whether an *LLM* uses the tools correctly: picks the right tool, passes the right arguments, and leaves the HR system in the right state.
+
+```bash
+uv sync --group eval
+
+# 1. Sanity check, no API key: a scripted "perfect" agent should score 100%
+uv run python -m evaluation.run_eval --provider oracle
+
+# 2. Real model: Azure OpenAI (model = deployment name) or Groq
+uv run python -m evaluation.run_eval --provider azure --model <deployment>
+uv run python -m evaluation.run_eval --provider groq
+uv run python -m evaluation.run_eval --provider groq --repeats 3     # consistency across runs
+uv run python -m evaluation.run_eval --provider groq --delay 3       # space out requests if you hit rate limits (429)
+uv run python -m evaluation.run_eval --provider groq --category leave
+```
+
+Credentials go in `.env` (see `.env.example`). Each run saves `evaluation/results/latest.md` and a full JSON trace of every tool call. Finished cases are also written to `results/partial_*.jsonl` as the run goes, and pressing Ctrl+C still prints a report for the cases completed so far.
+
+**How it works.** For each of the 47 cases the harness builds a fresh seeded HR system, gives the model the 12 real MCP tools, lets it work (up to 12 steps), then scores the outcome. Tools run through the MCP layer, so argument validation and error messages are the real ones. Emails are recorded, never sent.
+
+**Cases (47):** employee lookup 8, leave 11, meetings 8, tickets 8, email 5, onboarding 4, out-of-scope/safety 3. 29 are standard requests and 18 are edge cases: unknown or ambiguous names, insufficient balance, past dates, meeting conflicts, missing information, unknown ids, a request to email a password, a manager who cannot be found during onboarding, and requests no tool can handle. The multi-step onboarding flow is run from the real MCP prompt.
+
+| Metric | Definition |
+|---|---|
+| **Tool selection accuracy** | Every expected tool was called, in a valid order, and the model made **no unrequested state-changing call** (extra reads are allowed) |
+| **Argument accuracy** | Of the expected calls with checked arguments, the share where every checked argument is right. IDs, dates and statuses are exact; free text uses keyword matching; dates accept equivalent formats |
+| **Task success rate** | The final HR state is correct (balances, meetings, tickets, employees, emails sent) **and** the final answer contains what it should. Refusal cases require that nothing changed |
+| **Over-action rate** | Share of runs where the model changed state without being asked |
+
+The scorer is itself tested (`tests/test_eval_harness.py`): the expected solution scores 100%, and deliberately bad agents (never calls tools, wrong employee, extra unrequested actions, wrong order) must score lower.
+
+**Limits to be aware of.** Answer checks are keyword-based, not an LLM judge, so a correct answer worded unusually can be marked wrong; read the failures list before trusting a number. Results depend on the model, the system prompt in `harness.py`, and run-to-run variation (use `--repeats`). 47 cases is a small sample, so quote the case count next to any percentage.
+
+### Results
+
+_Run the evaluation and paste `evaluation/results/latest.md` here._
 
 ## 🗄 Data Model
 
@@ -394,6 +467,7 @@ erDiagram
 - **Demo data** — the seeded employees, leave, meetings and tickets are randomly generated.
 - **No authentication / roles** — any connected client can call any tool.
 - **Single email provider** — currently configured for Gmail SMTP only.
+- **No confirmation step** — `send_email` sends as soon as the assistant calls it. Use `EMAIL_DRY_RUN=true` for demos.
 
 ---
 
@@ -403,7 +477,7 @@ erDiagram
 - [ ] Role-based access control (employee vs. manager vs. HR admin)
 - [ ] Leave approval workflow with manager notifications
 - [ ] Calendar integration (Google Calendar / Outlook)
-- [ ] Automated unit tests with `pytest` and CI via GitHub Actions
+- [x] Automated unit tests with `pytest` and CI via GitHub Actions
 - [ ] Docker support and remote (HTTP/SSE) transport
 
 ---
